@@ -1574,7 +1574,7 @@ inline cudaError_t gemm(
         const int n_ctas       = num_sms * MC;
         const int rem          = total_tiles % n_ctas;
         const int waves        = (total_tiles + n_ctas - 1) / n_ctas;
-        const bool can_sk      = !(std::is_same<OutT, half>::value && (FP32_ACC_F16 || !f16_pair_ok));
+        const bool can_sk      = !(std::is_same<OutT, half>::value && !f16_pair_ok);
         const bool use_sk      = can_sk && (K >= K_FLUSH) &&
                                  (F_SK || total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
         if (use_sk) {
@@ -1595,13 +1595,6 @@ inline cudaError_t gemm(
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
                         std::integral_constant<int, 12>{}, std::false_type{});
     } else if (N <= 32) {
-        if constexpr (std::is_same<OutT, half>::value && FP32_ACC_F16) {
-            if (((M + 63) >> 6) * ((N + 31) >> 5) < num_sms) {
-                return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},
-                                std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
-                                std::integral_constant<int, 12>{}, std::false_type{});
-            }
-        }
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{},
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
                         std::integral_constant<int, 4>{}, std::false_type{});
@@ -1669,19 +1662,6 @@ inline cudaError_t gemm(
                 return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 128>{},
                                 std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
                                 std::integral_constant<int, 3>{}, std::true_type{});
-            }
-        }
-        if constexpr (std::is_same<OutT, half>::value && FP32_ACC_F16) {
-            // Without Stream-K (overflow-proof mode), pick a smaller tile when 64x64 leaves SMs idle.
-            if (((M + 63) >> 6) * ((N + 63) >> 6) < num_sms) {
-                if (((M + 63) >> 6) * ((N + 31) >> 5) >= num_sms) {
-                    return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{},
-                                    std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
-                                    std::integral_constant<int, 4>{}, std::false_type{});
-                }
-                return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},
-                                std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
-                                std::integral_constant<int, 12>{}, std::false_type{});
             }
         }
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{},
@@ -1820,14 +1800,24 @@ inline cudaError_t gemm_fast(
             }
         }
     }
-    // Small/medium N (9..127) with OutT = float: run native RED.F16x2 half path (+60-80% on Stream-K) + in-place widen.
+    // Medium N (17..127) with OutT = float: use RED.F16x2 + in-place widen ONLY when the shape
+    // actually benefits from Stream-K and M is moderate (avoids 350+ us widen penalty on LM-head).
     if constexpr (std::is_same<OutT, float>::value) {
-        if (N >= 9 && (M & 1) == 0 && (ldc & 1) == 0) {
-            half * Dh = reinterpret_cast<half *>(D);
-            cudaError_t err = gemm<WLoader, 256, half, false>(wp, Y, Dh, M, N, K, ldy, ldc * 2, num_sms, stream);
-            if (err != cudaSuccess) return err;
-            widen_rows_f16_to_f32_kernel<<<(unsigned int) N, 256, 0, stream>>>(D, M, ldc);
-            return cudaGetLastError();
+        if (N >= 17 && M <= 16384 && (M & 1) == 0 && (ldc & 1) == 0 && K >= 256) {
+            const int bn    = (N <= 32) ? 32 : ((N <= 96) ? 64 : 128);
+            const int mc    = (N > 96) ? 3 : 4;
+            const int tiles = ((M + 63) >> 6) * ((N + bn - 1) / bn);
+            const int ctas  = num_sms * mc;
+            const int rem   = tiles % ctas;
+            const int waves = (tiles + ctas - 1) / ctas;
+            const bool will_sk = (N > 96) || (tiles < ctas) || (rem != 0 && tiles * 100 < waves * ctas * 92);
+            if (will_sk) {
+                half * Dh = reinterpret_cast<half *>(D);
+                cudaError_t err = gemm<WLoader, 256, half, false>(wp, Y, Dh, M, N, K, ldy, ldc * 2, num_sms, stream);
+                if (err != cudaSuccess) return err;
+                widen_rows_f16_to_f32_kernel<<<(unsigned int) N, 256, 0, stream>>>(D, M, ldc);
+                return cudaGetLastError();
+            }
         }
     }
     return gemm<WLoader, 256, OutT, false>(wp, Y, D, M, N, K, ldy, ldc, num_sms, stream);
