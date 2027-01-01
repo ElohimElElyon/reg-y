@@ -1669,6 +1669,13 @@ inline cudaError_t gemm(
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
                         std::integral_constant<int, 12>{}, std::false_type{});
     } else if (N <= 32) {
+        if constexpr (std::is_same<OutT, half>::value && FP32_ACC_F16) {
+            if (((M + 63) >> 6) * ((N + 31) >> 5) < num_sms) {
+                return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},
+                                std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
+                                std::integral_constant<int, 12>{}, std::false_type{});
+            }
+        }
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{},
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
                         std::integral_constant<int, 4>{}, std::false_type{});
@@ -1683,7 +1690,7 @@ inline cudaError_t gemm(
                     if (M >= 256 && (K & 31) == 0 && K >= 32) {
                         const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                         const int waves = (t256 + n_ctas - 1) / n_ctas;
-                        if (t256 >= n_ctas && t256 * 100 >= waves * n_ctas * 85) {
+                        if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
                             dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                             gemm_256x128_f16_kernel<8><<<g, 256, 0, stream>>>(
                                 wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
@@ -1718,7 +1725,7 @@ inline cudaError_t gemm(
                     if (M >= 256 && (K & 31) == 0 && K >= 32) {
                         const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                         const int waves = (t256 + n_ctas - 1) / n_ctas;
-                        if (t256 >= n_ctas && t256 * 100 >= waves * n_ctas * 85) {
+                        if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
                             dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                             gemm_256x128_generic_kernel<WLoader, 8><<<g, 256, 0, stream>>>(
                                 wp, Y, D, M, N, K, ldy, ldc);
@@ -1731,6 +1738,19 @@ inline cudaError_t gemm(
                 gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
                     wp, Y, D, M, N, K, ldy, ldc, n_ctas);
                 return cudaGetLastError();
+            }
+        }
+        if constexpr (std::is_same<OutT, half>::value && FP32_ACC_F16) {
+            // Without Stream-K (overflow-proof mode), pick a smaller tile when 64x64 leaves SMs idle.
+            if (((M + 63) >> 6) * ((N + 63) >> 6) < num_sms) {
+                if (((M + 63) >> 6) * ((N + 31) >> 5) >= num_sms) {
+                    return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{},
+                                    std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
+                                    std::integral_constant<int, 4>{}, std::false_type{});
+                }
+                return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},
+                                std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
+                                std::integral_constant<int, 12>{}, std::false_type{});
             }
         }
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{},
@@ -1802,7 +1822,7 @@ inline cudaError_t gemm_fast(
                 if (M >= 256 && (K & 31) == 0 && K >= 32) {
                     const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                     const int waves = (t256 + n_ctas - 1) / n_ctas;
-                    if (t256 >= n_ctas && t256 * 100 >= waves * n_ctas * 85) {
+                    if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
                         dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                         gemm_256x128_f16_kernel<8, OutT><<<g, 256, 0, stream>>>(
                             wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
@@ -1831,7 +1851,7 @@ inline cudaError_t gemm_fast(
                 if (M >= 256 && (K & 31) == 0 && K >= 32) {
                     const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                     const int waves = (t256 + n_ctas - 1) / n_ctas;
-                    if (t256 >= n_ctas && t256 * 100 >= waves * n_ctas * 85) {
+                    if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
                         dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                         gemm_256x128_generic_kernel<WLoader, 8, OutT><<<g, 256, 0, stream>>>(
                             wp, Y, D, M, N, K, ldy, ldc);
@@ -1855,6 +1875,16 @@ inline cudaError_t gemm_fast(
                     wp, Y, D, M, N, K, ldy, ldc, n_ctas);
                 return cudaGetLastError();
             }
+        }
+    }
+    // Small/medium N (9..127) with OutT = float: run native RED.F16x2 half path (+60-80% on Stream-K!) + in-place widen.
+    if constexpr (std::is_same<OutT, float>::value) {
+        if (N >= 9 && (M & 1) == 0 && (ldc & 1) == 0) {
+            half * Dh = reinterpret_cast<half *>(D);
+            cudaError_t err = gemm<WLoader, 256, half, false>(wp, Y, Dh, M, N, K, ldy, ldc * 2, num_sms, stream);
+            if (err != cudaSuccess) return err;
+            widen_rows_f16_to_f32_kernel<<<(unsigned int) N, 256, 0, stream>>>(D, M, ldc);
+            return cudaGetLastError();
         }
     }
     return gemm<WLoader, 256, OutT, false>(wp, Y, D, M, N, K, ldy, ldc, num_sms, stream);
