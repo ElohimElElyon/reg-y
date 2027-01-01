@@ -17,11 +17,17 @@
 //   - The activation/B tile (Y) stays 100% in registers across warp lanes and is broadcast
 //     via __shfl_sync + PTX fma.rn.f16x2 (.H0_H0 / .H1_H1) modifiers.
 //   - Auto-routed across the entire N=1..inf spectrum (0 spills across all kernels):
-//       * N=1..8   : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR -> 575 GB/s N=1, 4.18 TF N=8)
-//       * N=9..16  : 32x16x32 (1-warp, 0 BAR, 5.1 KB SMEM -> 4.54 TF)
-//       * N=17..32 : 64x32x32 (4-warp, 9.2 KB SMEM -> 8.61 TF)
-//       * N>32     : 64x64x32 (4-warp, 9.2 KB SMEM -> 13.5-14.4 TF; Stream-K / 2D)
-//   - Supports FP32 output (RED.E.ADD.F32) and native FP16x2 output (RED.E.ADD.F16x2, +11-50% on Stream-K).
+//       * N=1..8     : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR -> 575 GB/s N=1, 4.18 TF N=8)
+//       * N=9..16    : 32x16x32  (1-warp, 0 BAR, 5.1 KB SMEM -> 4.54 TF)
+//       * N=17..32   : 64x32x32  (4-warp, 9.2 KB SMEM -> 8.61 TF)
+//       * N=33..96   : 64x64x32  (4-warp, 9.2 KB SMEM -> 13.5-14.4 TF; Stream-K / 2D)
+//       * N>96       : 64x128x32 (4-warp, 3 CTAs/SM) or 128x128 FP32-acc (N>=1024)
+//       * Fast FP16  : 256x128 (pure HFMA2, 16.4-17.3 TF) / SK128 (RED.F16x2, 12+ TF)
+//   - Precision modes:
+//       * gemm / gemm_f16 / gemm_f16_to_f16_safe : periodic FP32 flush every K_FLUSH=256
+//         (NMSE ~5e-6 at K=14336, immune to >65504 intermediate overflow).
+//       * gemm_fast / gemm_f16_to_f16 : pure FP16 accumulation (cublasHgemm-like,
+//         NMSE ~1e-5..3e-4 at K=4k..14k; Stream-K atomic RED is non-deterministic).
 //   - Custom quantized formats (no-fp4, no-fp8, no-bf16, no-intq) plug in via WLoader.
 
 namespace no_wmma {
@@ -152,7 +158,7 @@ static __device__ __forceinline__ void pack_pair_k4(
 //   - h_acc: [TM2][TN] FP16x2 accumulators (2*TM2 rows x TN columns per thread)
 template <int BK, int TN, int PAIRS, int K_PER_LANE, int SW_STRIDE, int TM2 = 4>
 static __device__ __forceinline__ void mma_k_tile_ptr(
-        const half * __restrict__ sW_rd_ptr,
+        const half * sW_rd_ptr,
         int ln,
         const uint32_t * __restrict__ y_reg,
         uint32_t h_acc[TM2][TN]) {
@@ -202,36 +208,7 @@ static __device__ __forceinline__ void mma_k_tile_ptr(
     }
 }
 
-// 2D-array convenience wrapper around mma_k_tile_ptr.
-template <int BK, int TN, int PAIRS, int K_PER_LANE, int SW_STRIDE, int TM2 = 4>
-static __device__ __forceinline__ void mma_k_tile(
-        const half (* __restrict__ sW_st)[SW_STRIDE],
-        int tm_base,
-        int ln,
-        const uint32_t * __restrict__ y_reg,
-        uint32_t h_acc[TM2][TN]) {
-    mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(&sW_st[0][tm_base], ln, y_reg, h_acc);
-}
-
-// Flush FP16x2 tile accumulators into FP32 with optional per-column scale and zero h_acc.
-template <int TN, int TM2 = 4>
-static __device__ __forceinline__ void flush_f32(
-        uint32_t h_acc[TM2][TN],
-        float    f_acc[TM2 * 2][TN],
-        const float scales[TN]) {
-#pragma unroll
-    for (int j = 0; j < TN; ++j) {
-        const float sc = scales[j];
-#pragma unroll
-        for (int i = 0; i < TM2; ++i) {
-            const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&h_acc[i][j]));
-            f_acc[i * 2 + 0][j] += f2.x * sc;
-            f_acc[i * 2 + 1][j] += f2.y * sc;
-            h_acc[i][j] = 0u;
-        }
-    }
-}
-
+// Flush FP16x2 tile accumulators into FP32 and zero h_acc.
 template <int TN, int TM2 = 4>
 static __device__ __forceinline__ void flush_f32_unscaled(
         uint32_t h_acc[TM2][TN],
@@ -274,7 +251,7 @@ struct Fp16WLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         // Pure register bit-extract (no local address taken -> eliminates spurious MEMBAR.CTA).
         uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
         dst[ 0 * SW_STRIDE] = (uint16_t) (q0.x);        dst[ 1 * SW_STRIDE] = (uint16_t) (q0.x >> 16);
@@ -310,10 +287,39 @@ struct prefer_256x128<T, std::void_t<decltype(T::kPrefer256x128)>>
 
 template <typename OutT>
 __device__ __forceinline__ void write_out_elem(OutT * D, int64_t idx, float val, bool is_full) {
-    if constexpr (std::is_same<OutT, float>::value) {
-        if (is_full) D[idx] = val;
-        else         red_global_add_f32(&D[idx], val);
+    static_assert(std::is_same<OutT, float>::value, "write_out_elem only supports OutT = float");
+    if (is_full) D[idx] = val;
+    else         red_global_add_f32(&D[idx], val);
+}
+
+template <typename T>
+inline cudaError_t zero_out_2d(T * D, int M, int N, int ldc, cudaStream_t stream) {
+    if (M <= 0 || N <= 0) return cudaSuccess;
+    if (ldc == M) {
+        return cudaMemsetAsync(D, 0, (size_t) N * (size_t) M * sizeof(T), stream);
     }
+    return cudaMemset2DAsync(D, (size_t) ldc * sizeof(T), 0, (size_t) M * sizeof(T), (size_t) N, stream);
+}
+
+inline cudaError_t zero_out_f16_in_f32(float * D, int M, int N, int ldc, cudaStream_t stream) {
+    if (M <= 0 || N <= 0) return cudaSuccess;
+    return cudaMemset2DAsync(D, (size_t) ldc * sizeof(float), 0, (size_t) M * sizeof(half), (size_t) N, stream);
+}
+
+inline int resolve_num_sms(int num_sms) {
+    if (num_sms > 0) return num_sms;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 56;
+    static int cache[64] = {};
+    if (cache[dev] == 0) {
+        int sms = 56;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            cache[dev] = sms;
+        } else {
+            return 56;
+        }
+    }
+    return cache[dev];
 }
 } // namespace detail
 
@@ -487,6 +493,15 @@ inline cudaError_t gemv_shfl(
         int M, int N, int K,
         int ldy, int ldc,
         cudaStream_t stream = 0) {
+    if (M == 0 || N == 0) return cudaSuccess;
+    if (M < 0 || N < 1 || N > 8 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
+        if (wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
+    }
+    if (K == 0) return detail::zero_out_2d(D, M, N, ldc, stream);
+    if ((K & 255) != 0) return cudaErrorInvalidValue;
     constexpr int ROWS_CTA = 8; // WARPS(2) * M_GROUPS(2) * R_ROWS(2)
     const int grid = (M + ROWS_CTA - 1) / ROWS_CTA;
     if (N == 1)      gemv_shfl_kernel<WLoader, OutT, 1, 2, 2, 2><<<grid, 64, 0, stream>>>(wp, Y, D, M, N, K, ldy, ldc);
@@ -546,8 +561,8 @@ static __global__ void gemm_kernel(
     const int y_col0 = wid * WARP_N + y_pair * 2;
     const int y_k0   = y_kgrp * K_PER_LANE;
 
-    half * __restrict__ sW_rd_base = &sW[0][0][tm_base];
-    half * __restrict__ sW_wr_base = &sW[0][w_h * (16 * W_SLOTS)][w_r];
+    half * sW_rd_base = &sW[0][0][tm_base];
+    half * sW_wr_base = &sW[0][w_h * (16 * W_SLOTS)][w_r];
 
     const int tiles_m    = (M + BM - 1) / BM;
     const int tiles_n    = (N + BN - 1) / BN;
@@ -684,6 +699,7 @@ static __global__ void gemm_kernel(
 
         if constexpr (std::is_same<OutT, half>::value) {
             if (is_full) {
+                const bool even_ldc = ((ldc & 1) == 0);
 #pragma unroll
                 for (int j = 0; j < TN; ++j) {
                     const int col = blk_n + tn_base + j;
@@ -691,9 +707,12 @@ static __global__ void gemm_kernel(
 #pragma unroll
                         for (int i = 0; i < TM2; ++i) {
                             const int row = blk_m + tm_base + i * 2;
-                            if (row + 1 < M) {
+                            if (even_ldc && row + 1 < M) {
                                 *reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row) =
                                     __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
+                            } else {
+                                if (row < M)     D[int64_t(col) * ldc + row]     = __float2half_rn(f_acc[i * 2 + 0][j]);
+                                if (row + 1 < M) D[int64_t(col) * ldc + row + 1] = __float2half_rn(f_acc[i * 2 + 1][j]);
                             }
                         }
                     }
@@ -739,23 +758,21 @@ static __global__ void gemm_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// 128x128x16 Dual-SMEM HFMA2 GEMM for large-N (256 thr = 8 warps, 8x8/thr,
-// 0 SHFL, conflict-free LDS.128 on W & Y, GROUP_M=8 L2 swizzle, 0 spills):
-//   - OutT = half  : pure FP16 acc (REG:76..80, 3 CTAs/SM = 24w/SM) + 8x STG.128
-//   - STS32 + PF_MID variant for mid-size (e.g. 2048^3, +6.7%)
-//   - OutT = float : periodic FP32 flush (REG:128, 2 CTAs/SM) -> 2x cuBLAS 32F
+// 128x128x16 Dual-SMEM HFMA2 GEMM with periodic FP32 flush (256 thr = 8 warps,
+// 8x8/thr, 0 SHFL, conflict-free LDS.128 on W & Y, GROUP_M=8 L2 swizzle, 0 spills):
+//   - Used for large-N FP32-acc paths (gemm_f16 / gemm_f16_to_f16_safe, REG:128, 2 CTAs/SM).
+//   - Requires even M and ldc, (K & 15) == 0 && K >= 16, 8-aligned ldw and ldy.
 // ----------------------------------------------------------------------------
-template <typename OutT, int BK = 16, int GROUP_M = 8, int K_FLUSH = 256, bool STS32 = false, bool PF_MID = false, bool FORCE_FP32_ACC = false>
-__launch_bounds__(256, (std::is_same<OutT, half>::value && !FORCE_FP32_ACC) ? 3 : 2)
+template <typename OutT, int BK = 16, int GROUP_M = 8, int K_FLUSH = 256>
+__launch_bounds__(256, 2)
 static __global__ void gemm_128x128_f16_kernel(
         const half * __restrict__ W,
         const half * __restrict__ Y,
         OutT       * __restrict__ D,
         int M, int N, int K, int ldw, int ldy, int ldc) {
-    constexpr int  BM       = 128;
-    constexpr int  BN       = 128;
-    constexpr int  STRIDE   = 136;
-    constexpr bool FP32_ACC = FORCE_FP32_ACC || std::is_same<OutT, float>::value;
+    constexpr int BM     = 128;
+    constexpr int BN     = 128;
+    constexpr int STRIDE = 136;
 
     __shared__ alignas(16) uint16_t sW[2][BK][STRIDE];
     __shared__ alignas(16) uint16_t sY[2][BK][STRIDE];
@@ -775,11 +792,9 @@ static __global__ void gemm_128x128_f16_kernel(
     const int rem     = linear - grp_id * grp_sz;
     const int blk_m   = (first_m + (rem % gm_sz)) << 7;
     const int blk_n   = (rem / gm_sz) << 7;
-    if constexpr (FP32_ACC) {
-        if (tid == 0) {
-            s_blk[0] = blk_m;
-            s_blk[1] = blk_n;
-        }
+    if (tid == 0) {
+        s_blk[0] = blk_m;
+        s_blk[1] = blk_n;
     }
 
     const int wm   = (wid & 3) * 32 + (lane & 3) * 8;
@@ -800,23 +815,10 @@ static __global__ void gemm_128x128_f16_kernel(
         yp_cur += BK;
     };
     auto store_one = [&](uint16_t (&s)[2][BK][STRIDE], int st, uint4 gv) {
-        if constexpr (!STS32) {
-            s[st][ld_k + 0][ld_r] = (uint16_t) (gv.x);        s[st][ld_k + 1][ld_r] = (uint16_t) (gv.x >> 16);
-            s[st][ld_k + 2][ld_r] = (uint16_t) (gv.y);        s[st][ld_k + 3][ld_r] = (uint16_t) (gv.y >> 16);
-            s[st][ld_k + 4][ld_r] = (uint16_t) (gv.z);        s[st][ld_k + 5][ld_r] = (uint16_t) (gv.z >> 16);
-            s[st][ld_k + 6][ld_r] = (uint16_t) (gv.w);        s[st][ld_k + 7][ld_r] = (uint16_t) (gv.w >> 16);
-        } else {
-            const int odd = tid & 1, r_even = ld_r & ~1;
-            const uint32_t p0 = __shfl_xor_sync(0xffffffffu, odd ? gv.x : gv.z, 1);
-            const uint32_t p1 = __shfl_xor_sync(0xffffffffu, odd ? gv.y : gv.w, 1);
-            const uint32_t a0 = odd ? p0 : gv.x, b0 = odd ? gv.z : p0;
-            const uint32_t a1 = odd ? p1 : gv.y, b1 = odd ? gv.w : p1;
-            const int k0 = ld_k + odd * 4;
-            *reinterpret_cast<uint32_t *>(&s[st][k0 + 0][r_even]) = __byte_perm(a0, b0, 0x5410u);
-            *reinterpret_cast<uint32_t *>(&s[st][k0 + 1][r_even]) = __byte_perm(a0, b0, 0x7632u);
-            *reinterpret_cast<uint32_t *>(&s[st][k0 + 2][r_even]) = __byte_perm(a1, b1, 0x5410u);
-            *reinterpret_cast<uint32_t *>(&s[st][k0 + 3][r_even]) = __byte_perm(a1, b1, 0x7632u);
-        }
+        s[st][ld_k + 0][ld_r] = (uint16_t) (gv.x);        s[st][ld_k + 1][ld_r] = (uint16_t) (gv.x >> 16);
+        s[st][ld_k + 2][ld_r] = (uint16_t) (gv.y);        s[st][ld_k + 3][ld_r] = (uint16_t) (gv.y >> 16);
+        s[st][ld_k + 4][ld_r] = (uint16_t) (gv.z);        s[st][ld_k + 5][ld_r] = (uint16_t) (gv.z >> 16);
+        s[st][ld_k + 6][ld_r] = (uint16_t) (gv.w);        s[st][ld_k + 7][ld_r] = (uint16_t) (gv.w >> 16);
     };
     auto store_s = [&](int st) {
         store_one(sW, st, g_w);
@@ -824,30 +826,25 @@ static __global__ void gemm_128x128_f16_kernel(
     };
 
     uint32_t acc[4][8];
+    float    f_acc[8][8];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][j] = 0u;
-
-    float f_acc[FP32_ACC ? 8 : 1][FP32_ACC ? 8 : 1];
-    if constexpr (FP32_ACC) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 8; ++i)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) f_acc[i][j] = 0.0f;
-    }
+        for (int j = 0; j < 8; ++j) f_acc[i][j] = 0.0f;
 
     auto flush = [&]() {
-        if constexpr (FP32_ACC) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&acc[i][j]));
-                    f_acc[i * 2 + 0][j] += f2.x;
-                    f_acc[i * 2 + 1][j] += f2.y;
-                    acc[i][j] = 0u;
-                }
+            for (int j = 0; j < 8; ++j) {
+                const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&acc[i][j]));
+                f_acc[i * 2 + 0][j] += f2.x;
+                f_acc[i * 2 + 1][j] += f2.y;
+                acc[i][j] = 0u;
             }
         }
     };
@@ -856,7 +853,7 @@ static __global__ void gemm_128x128_f16_kernel(
     store_s(0);
     __syncthreads();
 
-    auto mma_stage = [&](int st, bool do_mid) {
+    auto mma_stage = [&](int st) {
         uint4 wa[2], yb[2];
         wa[0] = *reinterpret_cast<const uint4 *>(&sW[st][0][wm]);
         yb[0] = *reinterpret_cast<const uint4 *>(&sY[st][0][wn]);
@@ -867,9 +864,6 @@ static __global__ void gemm_128x128_f16_kernel(
             if (k + 1 < BK) {
                 wa[sn] = *reinterpret_cast<const uint4 *>(&sW[st][k + 1][wm]);
                 yb[sn] = *reinterpret_cast<const uint4 *>(&sY[st][k + 1][wn]);
-            }
-            if constexpr (PF_MID) {
-                if (k == 8 && do_mid) prefetch_g();
             }
             const uint32_t yv[4] = { yb[sc].x, yb[sc].y, yb[sc].z, yb[sc].w };
 #pragma unroll
@@ -887,59 +881,35 @@ static __global__ void gemm_128x128_f16_kernel(
     constexpr int TPC = K_FLUSH / BK;
     int fc = 0;
     for (int kt = 0; kt + 1 < n_kt; ++kt) {
-        if constexpr (!PF_MID) prefetch_g();
-        mma_stage(st, true);
-        if constexpr (FP32_ACC) {
-            if (++fc == TPC) {
-                flush();
-                fc = 0;
-            }
+        prefetch_g();
+        mma_stage(st);
+        if (++fc == TPC) {
+            flush();
+            fc = 0;
         }
         st ^= 1;
         store_s(st);
         __syncthreads();
     }
-    mma_stage(st, false);
+    mma_stage(st);
     flush();
 
-    if constexpr (FP32_ACC) {
-        const int ep_bm = s_blk[0];
-        const int ep_bn = s_blk[1];
+    const int ep_bm = s_blk[0];
+    const int ep_bn = s_blk[1];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int col = ep_bn + wn + j;
-            if (col < N) {
+    for (int j = 0; j < 8; ++j) {
+        const int col = ep_bn + wn + j;
+        if (col < N) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int row = ep_bm + wm + i * 2;
-                    if (row + 1 < M) {
-                        if constexpr (std::is_same<OutT, float>::value) {
-                            *reinterpret_cast<float2 *>(D + int64_t(col) * ldc + row) =
-                                make_float2(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
-                        } else {
-                            *reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row) =
-                                __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int col = blk_n + wn + j;
-            if (col < N) {
-                if (can_stg128) {
-                    *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm) =
-                        make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int row = blk_m + wm + i * 2;
-                        if (row + 1 < M) {
-                            *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
-                        }
+            for (int i = 0; i < 4; ++i) {
+                const int row = ep_bm + wm + i * 2;
+                if (row + 1 < M) {
+                    if constexpr (std::is_same<OutT, float>::value) {
+                        *reinterpret_cast<float2 *>(D + int64_t(col) * ldc + row) =
+                            make_float2(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
+                    } else {
+                        *reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row) =
+                            __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
                     }
                 }
             }
@@ -947,13 +917,13 @@ static __global__ void gemm_128x128_f16_kernel(
     }
 }
 
-// Stream-K 128x128x16 Dual-SMEM HFMA2 GEMM (OutT=half, RED.F16x2, 2 CTAs/SM, 0 SHFL) for N=128..1024.
-template <int BK = 16, int MIN_CTAS = 2, typename OutT = half>
+// Stream-K 128x128x16 Dual-SMEM HFMA2 GEMM (half output via RED.F16x2, 2 CTAs/SM, 0 SHFL).
+template <int BK = 16, int MIN_CTAS = 2>
 __launch_bounds__(256, MIN_CTAS)
 static __global__ void gemm_sk_128x128_f16_kernel(
         const half * __restrict__ W,
         const half * __restrict__ Y,
-        OutT       * __restrict__ D,
+        half       * __restrict__ D,
         int M, int N, int K, int ldw, int ldy, int ldc, int n_ctas) {
     constexpr int STRIDE = 136;
     __shared__ alignas(16) uint16_t sW[2][BK][STRIDE];
@@ -1044,56 +1014,24 @@ static __global__ void gemm_sk_128x128_f16_kernel(
         }
         mma(st);
 
-        if constexpr (std::is_same<OutT, float>::value) {
-            const bool can_stg128 = is_full && ((ldc & 3) == 0) && (blk_m + wm + 7 < M);
+        const bool can_stg128 = is_full && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int col = blk_n + wn + j;
-                if (col >= N) continue;
-                if (can_stg128) {
-                    const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&acc[0][j]));
-                    const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&acc[1][j]));
-                    const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&acc[2][j]));
-                    const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&acc[3][j]));
-                    *reinterpret_cast<float4 *>(D + int64_t(col) * ldc + blk_m + wm + 0) =
-                        make_float4(f0.x, f0.y, f1.x, f1.y);
-                    *reinterpret_cast<float4 *>(D + int64_t(col) * ldc + blk_m + wm + 4) =
-                        make_float4(f2.x, f2.y, f3.x, f3.y);
-                } else {
+        for (int j = 0; j < 8; ++j) {
+            const int col = blk_n + wn + j;
+            if (col >= N) continue;
+            if (can_stg128) {
+                *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm) =
+                    make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+            } else {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int row = blk_m + wm + i * 2;
-                        const float2 fv = __half22float2(*reinterpret_cast<const half2 *>(&acc[i][j]));
+                for (int i = 0; i < 4; ++i) {
+                    const int row = blk_m + wm + i * 2;
+                    if (row + 1 < M) {
                         if (is_full) {
-                            if (row < M)     D[int64_t(col) * ldc + row]     = fv.x;
-                            if (row + 1 < M) D[int64_t(col) * ldc + row + 1] = fv.y;
+                            *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
                         } else {
-                            if (row < M)     red_global_add_f32(D + int64_t(col) * ldc + row,     fv.x);
-                            if (row + 1 < M) red_global_add_f32(D + int64_t(col) * ldc + row + 1, fv.y);
-                        }
-                    }
-                }
-            }
-        } else {
-            const bool can_stg128 = is_full && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int col = blk_n + wn + j;
-                if (col >= N) continue;
-                if (can_stg128) {
-                    *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm) =
-                        make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int row = blk_m + wm + i * 2;
-                        if (row + 1 < M) {
-                            if (is_full) {
-                                *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
-                            } else {
-                                red_global_add_f16x2(reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row),
-                                                     *reinterpret_cast<const half2 *>(&acc[i][j]));
-                            }
+                            red_global_add_f16x2(reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row),
+                                                 *reinterpret_cast<const half2 *>(&acc[i][j]));
                         }
                     }
                 }
@@ -1437,15 +1375,15 @@ static __global__ void gemm_256x128_generic_kernel(
 }
 
 // Warp-Split Stream-K 128x128x16 Dual-SMEM HFMA2 GEMM for any 16-weight WLoader
-// (OutT=half, RED.F16x2, 2 CTAs/SM, 0 SHFL.IDX, 0 spills):
+// (half output via RED.F16x2, 2 CTAs/SM, 0 SHFL.IDX, 0 spills):
 //   - Warps 0..3 (tid 0..127)  : load & store 128 rows x 16 K of W via WLoader
 //   - Warps 4..7 (tid 128..255): load & store 128 cols x 16 K of Y (2x uint4)
-template <typename WLoader, int BK = 16, int MIN_CTAS = 2, typename OutT = half>
+template <typename WLoader, int BK = 16, int MIN_CTAS = 2>
 __launch_bounds__(256, MIN_CTAS)
 static __global__ void gemm_sk_128x128_generic_kernel(
         typename WLoader::Params wp,
         const half * __restrict__ Y,
-        OutT       * __restrict__ D,
+        half       * __restrict__ D,
         int M, int N, int K, int ldy, int ldc, int n_ctas) {
     constexpr int STRIDE = 136;
     __shared__ alignas(16) half     sW[2][BK][STRIDE];
@@ -1555,56 +1493,24 @@ static __global__ void gemm_sk_128x128_generic_kernel(
         }
         mma(st);
 
-        if constexpr (std::is_same<OutT, float>::value) {
-            const bool can_stg128 = is_full && ((ldc & 3) == 0) && (blk_m + wm + 7 < M);
+        const bool can_stg128 = is_full && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int col = blk_n + wn + j;
-                if (col >= N) continue;
-                if (can_stg128) {
-                    const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&acc[0][j]));
-                    const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&acc[1][j]));
-                    const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&acc[2][j]));
-                    const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&acc[3][j]));
-                    *reinterpret_cast<float4 *>(D + int64_t(col) * ldc + blk_m + wm + 0) =
-                        make_float4(f0.x, f0.y, f1.x, f1.y);
-                    *reinterpret_cast<float4 *>(D + int64_t(col) * ldc + blk_m + wm + 4) =
-                        make_float4(f2.x, f2.y, f3.x, f3.y);
-                } else {
+        for (int j = 0; j < 8; ++j) {
+            const int col = blk_n + wn + j;
+            if (col >= N) continue;
+            if (can_stg128) {
+                *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm) =
+                    make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+            } else {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int row = blk_m + wm + i * 2;
-                        const float2 fv = __half22float2(*reinterpret_cast<const half2 *>(&acc[i][j]));
+                for (int i = 0; i < 4; ++i) {
+                    const int row = blk_m + wm + i * 2;
+                    if (row + 1 < M) {
                         if (is_full) {
-                            if (row < M)     D[int64_t(col) * ldc + row]     = fv.x;
-                            if (row + 1 < M) D[int64_t(col) * ldc + row + 1] = fv.y;
+                            *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
                         } else {
-                            if (row < M)     red_global_add_f32(D + int64_t(col) * ldc + row,     fv.x);
-                            if (row + 1 < M) red_global_add_f32(D + int64_t(col) * ldc + row + 1, fv.y);
-                        }
-                    }
-                }
-            }
-        } else {
-            const bool can_stg128 = is_full && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int col = blk_n + wn + j;
-                if (col >= N) continue;
-                if (can_stg128) {
-                    *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm) =
-                        make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int row = blk_m + wm + i * 2;
-                        if (row + 1 < M) {
-                            if (is_full) {
-                                *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
-                            } else {
-                                red_global_add_f16x2(reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row),
-                                                     *reinterpret_cast<const half2 *>(&acc[i][j]));
-                            }
+                            red_global_add_f16x2(reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row),
+                                                 *reinterpret_cast<const half2 *>(&acc[i][j]));
                         }
                     }
                 }
@@ -1616,25 +1522,43 @@ static __global__ void gemm_sk_128x128_generic_kernel(
 }
 
 // Generic host launcher with combinatorial optimal routing:
-//   N=1..8   : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR)
-//   N=9..16  : 32x16x32  (1-warp, 0 BAR)
-//   N=17..32 : 64x32x32  (4-warp)
-//   N=33..96 : 64x64x32  (4-warp, 8x4/thr, 4 CTAs/SM)
-//   N>96     : 64x128x32 (4-warp, 8x8/thr, 3 CTAs/SM, split-Y, 14.6+ TF)
-// Supports OutT = float (RED.F32) or OutT = half (native RED.F16x2, +11-50% on Stream-K; requires even ldc).
+//   N=1..8     : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR, FP32 flush)
+//   N=9..16    : 32x16x32  (1-warp, 0 BAR, FP32 flush)
+//   N=17..32   : 64x32x32  (4-warp, FP32 flush)
+//   N=33..96   : 64x64x32  (4-warp, 8x4/thr, 4 CTAs/SM, FP32 flush)
+//   N>96       : 64x128x32 (4-warp, 3 CTAs/SM, FP32 flush) or 128x128 FP32-acc (N>=1024, Fp16WLoader)
+//   N>=128, M>=128 (OutT=half, !FP32_ACC_F16): 256x128 (pure HFMA2) or SK128 (RED.F16x2)
+// Precision:
+//   - OutT=float or FP32_ACC_F16=true: periodic FP32 flush every K_FLUSH (NMSE ~5e-6 at K=14336).
+//   - OutT=half with FP32_ACC_F16=false on N>=128, M>=128: pure FP16 accumulation (cublasHgemm-like).
+//   - Pass num_sms=0 (default) to auto-detect cudaDevAttrMultiProcessorCount on the active device.
 template <typename WLoader, int K_FLUSH = 256, typename OutT = float, bool FP32_ACC_F16 = false>
 inline cudaError_t gemm(
         typename WLoader::Params wp,
         const half * Y, OutT * D,
         int M, int N, int K,
         int ldy, int ldc,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
+    if (M == 0 || N == 0) return cudaSuccess;
+    if (M < 0 || N < 0 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
+        if (wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
+    }
+    if (K == 0) return detail::zero_out_2d(D, M, N, ldc, stream);
+    if ((K & 15) != 0) return cudaErrorInvalidValue;
+
+    num_sms = detail::resolve_num_sms(num_sms);
+
     if constexpr (detail::has_unpack_h2<WLoader>::value) {
-        if (N >= 1 && N <= 8 && (K & 255) == 0 && (ldy & 7) == 0) {
+        if (N >= 1 && N <= 8 && (K & 255) == 0) {
             return gemv_shfl<WLoader, OutT>(wp, Y, D, M, N, K, ldy, ldc, stream);
         }
     }
+
+    const bool f16_pair_ok = ((M & 1) == 0) && ((ldc & 1) == 0);
 
     auto dispatch = [&](auto bm_tag, auto bn_tag, auto bk_tag, auto thr_tag, auto mc_tag, auto force_sk_tag) -> cudaError_t {
         constexpr int BM       = decltype(bm_tag)::value;
@@ -1643,16 +1567,18 @@ inline cudaError_t gemm(
         constexpr int THR      = decltype(thr_tag)::value;
         constexpr int MC       = decltype(mc_tag)::value;
         constexpr bool F_SK    = decltype(force_sk_tag)::value;
+        if (K < BK || (K % BK) != 0) return cudaErrorInvalidValue;
         const int tiles_m      = (M + BM - 1) / BM;
         const int tiles_n      = (N + BN - 1) / BN;
         const int total_tiles  = tiles_m * tiles_n;
         const int n_ctas       = num_sms * MC;
         const int rem          = total_tiles % n_ctas;
         const int waves        = (total_tiles + n_ctas - 1) / n_ctas;
-        const bool use_sk      = !(std::is_same<OutT, half>::value && FP32_ACC_F16) &&
-                                 (K >= K_FLUSH) && (F_SK || total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
+        const bool can_sk      = !(std::is_same<OutT, half>::value && (FP32_ACC_F16 || !f16_pair_ok));
+        const bool use_sk      = can_sk && (K >= K_FLUSH) &&
+                                 (F_SK || total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
         if (use_sk) {
-            cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(OutT), stream);
+            cudaError_t err = detail::zero_out_2d(D, M, N, ldc, stream);
             if (err != cudaSuccess) return err;
             gemm_kernel<WLoader, OutT, BM, BN, BK, THR, K_FLUSH, true, MC><<<n_ctas, THR, 0, stream>>>(
                 wp, Y, D, M, N, K, ldy, ldc, n_ctas);
@@ -1682,22 +1608,21 @@ inline cudaError_t gemm(
     } else {
         if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
             const int t128 = ((M + 127) >> 7) * ((N + 127) >> 7);
-            const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
-                                (wp.ldw & 7) == 0 && (ldy & 7) == 0);
+            const bool ok128 = (f16_pair_ok && (K & 15) == 0 && K >= 16);
             if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
                 if (ok128 && N >= 128 && M >= 128) {
                     const int n_ctas = num_sms * 2;
                     if (M >= 256 && (K & 31) == 0 && K >= 32) {
                         const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                         const int waves = (t256 + n_ctas - 1) / n_ctas;
-                        if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
+                        if (t256 * 100 >= waves * n_ctas * 85) {
                             dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                             gemm_256x128_f16_kernel<8><<<g, 256, 0, stream>>>(
                                 wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
                             return cudaGetLastError();
                         }
                     }
-                    cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
+                    cudaError_t err = detail::zero_out_2d(D, M, N, ldc, stream);
                     if (err != cudaSuccess) return err;
                     gemm_sk_128x128_f16_kernel<16, 2><<<n_ctas, 256, 0, stream>>>(
                         wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc, n_ctas);
@@ -1706,7 +1631,7 @@ inline cudaError_t gemm(
             } else {
                 if (ok128 && N >= 1024 && t128 >= num_sms * 6) {
                     dim3 g((unsigned int) ((M + 127) >> 7), (unsigned int) ((N + 127) >> 7));
-                    gemm_128x128_f16_kernel<OutT, 16, 8, K_FLUSH, false, false, true><<<g, 256, 0, stream>>>(
+                    gemm_128x128_f16_kernel<OutT, 16, 8, K_FLUSH><<<g, 256, 0, stream>>>(
                         wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
                     return cudaGetLastError();
                 }
@@ -1718,15 +1643,14 @@ inline cudaError_t gemm(
             }
         } else {
             if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
-                const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
-                                    K >= 16 && (ldy & 7) == 0);
+                const bool ok128 = (f16_pair_ok && (K & 15) == 0 && K >= 16);
                 if (ok128 && N >= 128 && M >= 128) {
                     const int n_ctas = num_sms * 2;
                     if constexpr (detail::prefer_256x128<WLoader>::value) {
                         if (M >= 256 && (K & 31) == 0 && K >= 32) {
                             const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                             const int waves = (t256 + n_ctas - 1) / n_ctas;
-                            if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
+                            if (t256 * 100 >= waves * n_ctas * 85) {
                                 dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                                 gemm_256x128_generic_kernel<WLoader, 8><<<g, 256, 0, stream>>>(
                                     wp, Y, D, M, N, K, ldy, ldc);
@@ -1734,7 +1658,7 @@ inline cudaError_t gemm(
                             }
                         }
                     }
-                    cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
+                    cudaError_t err = detail::zero_out_2d(D, M, N, ldc, stream);
                     if (err != cudaSuccess) return err;
                     gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
                         wp, Y, D, M, N, K, ldy, ldc, n_ctas);
@@ -1766,32 +1690,32 @@ inline cudaError_t gemm(
     }
 }
 
-// Host launcher: D[N, M] (float) = W[M, K] * Y[N, K]^T
+// Host launcher: D[N, M] (float) = W[M, K] * Y[N, K]^T (periodic FP32 flush, NMSE ~5e-6)
 inline cudaError_t gemm_f16(
         const half * W, const half * Y, float * D,
         int M, int N, int K,
         int ldw, int ldy, int ldc,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
     return gemm<Fp16WLoader, 256, float>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
 }
 
-// Host launcher: D[N, M] (half, even ldc) = W[M, K] * Y[N, K]^T via native RED.E.ADD.F16x2
+// Host launcher: D[N, M] (half) = W[M, K] * Y[N, K]^T (fast FP16-acc on large shapes, cublasHgemm-like)
 inline cudaError_t gemm_f16_to_f16(
         const half * W, const half * Y, half * D,
         int M, int N, int K,
         int ldw, int ldy, int ldc,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
     return gemm<Fp16WLoader, 256, half, false>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
 }
 
-// Overflow-proof F16 -> F16 GEMM: periodic FP32 flush every 256 K (nmse ~5e-6, immune to >65504 outliers)
+// Overflow-proof F16 -> F16 GEMM: periodic FP32 flush every 256 K (NMSE ~5e-6, immune to >65504 outliers)
 inline cudaError_t gemm_f16_to_f16_safe(
         const half * W, const half * Y, half * D,
         int M, int N, int K,
         int ldw, int ldy, int ldc,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
     return gemm<Fp16WLoader, 256, half, true>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
 }
@@ -1810,55 +1734,67 @@ static __global__ void widen_rows_f16_to_f32_kernel(float * __restrict__ D, int 
     }
 }
 
-// Fast FP16-accum GEMM for ANY WLoader -> OutT (half or float):
-// - Large shapes (t256 >= 112): 256x128 HFMA2 kernel with fused OutT epilogue (16.4+ T, zero extra pass).
-// - Medium/uneven shapes: SK128 HFMA2 kernel via native RED.F16x2 (12+ T, +30% over RED.F32) + in-place row widen.
-// - Small shapes (N < 128): generic gemm<WLoader>.
+// Fast FP16-precision GEMM (cublasHgemm + widen semantics) for ANY WLoader -> OutT (half or float):
+// - Large shapes (t256 >= 85% of wave): 256x128 pure-HFMA2 kernel with fused OutT epilogue (16.4+ T).
+// - Medium/uneven shapes: SK128 via native RED.F16x2 (12+ T) + in-place row widen when OutT=float.
+// - Small N=9..127 (OutT=float): RED.F16x2 path + in-place row widen; N=1..8 uses FP32-acc gemv_shfl.
+// - NOTE: Outputs on N>=9 have FP16 dynamic range (<=65504) and FP16 rounding (non-deterministic on
+//   Stream-K). For full FP32 accumulation/range (logits, residuals, MTP), use gemm<WLoader, 256, float>.
 template <typename WLoader, typename OutT = float>
 inline cudaError_t gemm_fast(
         typename WLoader::Params wp,
         const half * Y, OutT * D,
         int M, int N, int K,
         int ldy, int ldc,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
-    if (N >= 128 && M >= 128 && (M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 && K >= 16 && (ldy & 7) == 0) {
+    if (M == 0 || N == 0) return cudaSuccess;
+    if (M < 0 || N < 0 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
+        if (wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
+    }
+    if (K == 0) return detail::zero_out_2d(D, M, N, ldc, stream);
+    if ((K & 15) != 0) return cudaErrorInvalidValue;
+
+    num_sms = detail::resolve_num_sms(num_sms);
+
+    if (N >= 128 && M >= 128 && (M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 && K >= 16) {
         const int n_ctas = num_sms * 2;
         if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
-            if ((wp.ldw & 7) == 0) {
-                if (M >= 256 && (K & 31) == 0 && K >= 32) {
-                    const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
-                    const int waves = (t256 + n_ctas - 1) / n_ctas;
-                    if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
-                        dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
-                        gemm_256x128_f16_kernel<8, OutT><<<g, 256, 0, stream>>>(
-                            wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
-                        return cudaGetLastError();
-                    }
-                }
-                if constexpr (std::is_same<OutT, float>::value) {
-                    half * Dh = reinterpret_cast<half *>(D);
-                    const int ldc_h = ldc * 2;
-                    cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(float), stream);
-                    if (err != cudaSuccess) return err;
-                    gemm_sk_128x128_f16_kernel<16, 2, half><<<n_ctas, 256, 0, stream>>>(
-                        wp.W, Y, Dh, M, N, K, wp.ldw, ldy, ldc_h, n_ctas);
-                    widen_rows_f16_to_f32_kernel<<<(unsigned int) N, 256, 0, stream>>>(D, M, ldc);
-                    return cudaGetLastError();
-                } else {
-                    cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
-                    if (err != cudaSuccess) return err;
-                    gemm_sk_128x128_f16_kernel<16, 2, half><<<n_ctas, 256, 0, stream>>>(
-                        wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc, n_ctas);
+            if (M >= 256 && (K & 31) == 0 && K >= 32) {
+                const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
+                const int waves = (t256 + n_ctas - 1) / n_ctas;
+                if (t256 * 100 >= waves * n_ctas * 85) {
+                    dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
+                    gemm_256x128_f16_kernel<8, OutT><<<g, 256, 0, stream>>>(
+                        wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
                     return cudaGetLastError();
                 }
+            }
+            if constexpr (std::is_same<OutT, float>::value) {
+                half * Dh = reinterpret_cast<half *>(D);
+                const int ldc_h = ldc * 2;
+                cudaError_t err = detail::zero_out_f16_in_f32(D, M, N, ldc, stream);
+                if (err != cudaSuccess) return err;
+                gemm_sk_128x128_f16_kernel<16, 2><<<n_ctas, 256, 0, stream>>>(
+                    wp.W, Y, Dh, M, N, K, wp.ldw, ldy, ldc_h, n_ctas);
+                widen_rows_f16_to_f32_kernel<<<(unsigned int) N, 256, 0, stream>>>(D, M, ldc);
+                return cudaGetLastError();
+            } else {
+                cudaError_t err = detail::zero_out_2d(D, M, N, ldc, stream);
+                if (err != cudaSuccess) return err;
+                gemm_sk_128x128_f16_kernel<16, 2><<<n_ctas, 256, 0, stream>>>(
+                    wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc, n_ctas);
+                return cudaGetLastError();
             }
         } else {
             if constexpr (detail::prefer_256x128<WLoader>::value) {
                 if (M >= 256 && (K & 31) == 0 && K >= 32) {
                     const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                     const int waves = (t256 + n_ctas - 1) / n_ctas;
-                    if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
+                    if (t256 * 100 >= waves * n_ctas * 85) {
                         dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
                         gemm_256x128_generic_kernel<WLoader, 8, OutT><<<g, 256, 0, stream>>>(
                             wp, Y, D, M, N, K, ldy, ldc);
@@ -1869,22 +1805,22 @@ inline cudaError_t gemm_fast(
             if constexpr (std::is_same<OutT, float>::value) {
                 half * Dh = reinterpret_cast<half *>(D);
                 const int ldc_h = ldc * 2;
-                cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(float), stream);
+                cudaError_t err = detail::zero_out_f16_in_f32(D, M, N, ldc, stream);
                 if (err != cudaSuccess) return err;
-                gemm_sk_128x128_generic_kernel<WLoader, 16, 2, half><<<n_ctas, 256, 0, stream>>>(
+                gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
                     wp, Y, Dh, M, N, K, ldy, ldc_h, n_ctas);
                 widen_rows_f16_to_f32_kernel<<<(unsigned int) N, 256, 0, stream>>>(D, M, ldc);
                 return cudaGetLastError();
             } else {
-                cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
+                cudaError_t err = detail::zero_out_2d(D, M, N, ldc, stream);
                 if (err != cudaSuccess) return err;
-                gemm_sk_128x128_generic_kernel<WLoader, 16, 2, half><<<n_ctas, 256, 0, stream>>>(
+                gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
                     wp, Y, D, M, N, K, ldy, ldc, n_ctas);
                 return cudaGetLastError();
             }
         }
     }
-    // Small/medium N (9..127) with OutT = float: run native RED.F16x2 half path (+60-80% on Stream-K!) + in-place widen.
+    // Small/medium N (9..127) with OutT = float: run native RED.F16x2 half path (+60-80% on Stream-K) + in-place widen.
     if constexpr (std::is_same<OutT, float>::value) {
         if (N >= 9 && (M & 1) == 0 && (ldc & 1) == 0) {
             half * Dh = reinterpret_cast<half *>(D);
@@ -1901,7 +1837,7 @@ inline cudaError_t gemm_f16_fast_to_f32(
         const half * W, const half * Y, float * D,
         int M, int N, int K,
         int ldw, int ldy, int ldc,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
     return gemm_fast<Fp16WLoader, float>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
 }
@@ -1965,8 +1901,8 @@ static __global__ void gemm_grouped_kernel(
     const int y_col0 = wid * WARP_N + y_pair * 2;
     const int y_k0   = y_kgrp * K_PER_LANE;
 
-    half * __restrict__ sW_rd_base = &sW[0][0][tm_base];
-    half * __restrict__ sW_wr_base = &sW[0][w_h * 16][w_r];
+    half * sW_rd_base = &sW[0][0][tm_base];
+    half * sW_wr_base = &sW[0][w_h * 16][w_r];
 
     auto sync_cta = [&]() {
         if constexpr (THR > 32) {
@@ -2126,17 +2062,45 @@ static __global__ void gemm_grouped_kernel(
     }
 }
 
-template <int BM, int BN, typename WLoader, typename OutT = float>
+template <int BM = 64, int BN = 32>
+struct GroupedPlan {
+    static constexpr int kBM = BM;
+    static constexpr int kBN = BN;
+    int total_tiles = 0;
+};
+
+template <int BM = 64, int BN = 32, typename WLoader, typename OutT = float>
 inline int prepare_grouped_descs(GroupedDesc<WLoader, OutT> * h_descs, int n_groups) {
+    static_assert((BM == 64 && BN == 32) || (BM == 32 && BN == 16),
+                  "prepare_grouped_descs supports 64x32 (BK=32) or 32x16 (BK=16)");
+    constexpr int BK = (BM == 64) ? 32 : 16;
+    if (n_groups < 0) return -1;
     int acc = 0;
     for (int g = 0; g < n_groups; ++g) {
-        const int tm = (h_descs[g].M + BM - 1) / BM;
-        const int tn = (h_descs[g].N + BN - 1) / BN;
+        const auto & d = h_descs[g];
+        if (d.M < 0 || d.N < 0 || d.K < 0) return -1;
         h_descs[g].tile_start = acc;
+        if (d.M == 0 || d.N == 0) {
+            h_descs[g].tile_end = acc;
+            continue;
+        }
+        if (d.K < BK || (d.K % BK) != 0 || d.ldc < d.M || d.ldy < d.K || (d.ldy & 7) != 0) {
+            return -1;
+        }
+        if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
+            if (d.wp.ldw < d.K || (d.wp.ldw & 7) != 0) return -1;
+        }
+        const int tm = (d.M + BM - 1) / BM;
+        const int tn = (d.N + BN - 1) / BN;
         acc += tm * tn;
         h_descs[g].tile_end = acc;
     }
     return acc;
+}
+
+template <int BM = 64, int BN = 32, typename WLoader, typename OutT = float>
+inline GroupedPlan<BM, BN> prepare_grouped_plan(GroupedDesc<WLoader, OutT> * h_descs, int n_groups) {
+    return GroupedPlan<BM, BN>{ prepare_grouped_descs<BM, BN>(h_descs, n_groups) };
 }
 
 // Persistent Grouped-MoE launcher: default 64x32x32 (THR=128, MIN_CTAS=4 -> +33-60% over BK=16!).
@@ -2146,14 +2110,16 @@ inline cudaError_t gemm_grouped(
         int n_groups,
         int total_tiles,
         int * d_tile_ctr = nullptr,
-        int num_sms = 56,
+        int num_sms = 0,
         cudaStream_t stream = 0) {
     static_assert((BM == 64 && BN == 32) || (BM == 32 && BN == 16),
                   "gemm_grouped supports 64x32 (BK=32, THR=128) or 32x16 (BK=16, THR=32, 1-warp)");
     constexpr int BK       = (BM == 64) ? 32  : 16;
     constexpr int THR      = (BM == 64) ? 128 : 32;
     constexpr int MIN_CTAS = (BM == 64) ? 4   : 12;
-    if (total_tiles <= 0 || n_groups <= 0) return cudaSuccess;
+    if (total_tiles < 0 || n_groups < 0) return cudaErrorInvalidValue;
+    if (total_tiles == 0 || n_groups == 0) return cudaSuccess;
+    num_sms = detail::resolve_num_sms(num_sms);
     if (d_tile_ctr != nullptr) {
         cudaError_t err = cudaMemsetAsync(d_tile_ctr, 0, sizeof(int), stream);
         if (err != cudaSuccess) return err;
@@ -2163,6 +2129,19 @@ inline cudaError_t gemm_grouped(
     gemm_grouped_kernel<WLoader, OutT, BM, BN, BK, THR, K_FLUSH, MIN_CTAS><<<grid, THR, 0, stream>>>(
         d_descs, n_groups, total_tiles, d_tile_ctr);
     return cudaGetLastError();
+}
+
+// Type-safe Grouped-MoE launcher binding prepare_grouped_plan<BM, BN> to gemm_grouped<BM, BN>.
+template <typename WLoader, int BM, int BN, int K_FLUSH = 256, typename OutT = float>
+inline cudaError_t gemm_grouped(
+        const GroupedDesc<WLoader, OutT> * d_descs,
+        int n_groups,
+        GroupedPlan<BM, BN> plan,
+        int * d_tile_ctr = nullptr,
+        int num_sms = 0,
+        cudaStream_t stream = 0) {
+    return gemm_grouped<WLoader, BM, BN, K_FLUSH, OutT>(
+        d_descs, n_groups, plan.total_tiles, d_tile_ctr, num_sms, stream);
 }
 
 } // namespace no_wmma

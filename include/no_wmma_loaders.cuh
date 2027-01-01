@@ -76,7 +76,7 @@ struct Bf16WLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
         const uint32_t raw[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
 #pragma unroll
@@ -134,7 +134,7 @@ struct Fp8RowWLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
         const uint32_t w[4] = { q.x, q.y, q.z, q.w };
 #pragma unroll
@@ -199,7 +199,7 @@ struct Mxfp8SoaWLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         const half2 sc256 = no_fp8_e8m0_to_half2_mul256(e_sc);
         uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
         const uint32_t w[4] = { q.x, q.y, q.z, q.w };
@@ -267,7 +267,7 @@ struct Mxfp8Super4WLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         const half2 sc256 = no_fp8_e8m0_to_half2_mul256(e_sc);
         uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
         const uint32_t w[4] = { q.x, q.y, q.z, q.w };
@@ -339,7 +339,7 @@ struct Nvfp4B16WLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         constexpr uint32_t k16384 = 0x74007400u;
         const half2 h16k = *reinterpret_cast<const half2 *>(&k16384);
         const half2 sc   = __float2half2_rn(no_fp4_ue4m3_to_float(sc_b));
@@ -418,7 +418,7 @@ struct Int8RowWLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         constexpr uint32_t k32768 = 0x78007800u;
         const half2 h32k = *reinterpret_cast<const half2 *>(&k32768);
         uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
@@ -511,7 +511,7 @@ struct Q8_0WLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         constexpr uint32_t k32768 = 0x78007800u;
         constexpr uint32_t k512   = 0x60006000u;
         constexpr uint32_t kN128  = 0xD800D800u;
@@ -599,7 +599,7 @@ struct Q4_0WLoader {
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+    __device__ __forceinline__ void store(half * sW_wr_ptr) const {
         constexpr uint32_t k32768 = 0x78007800u;
         constexpr uint32_t k8     = 0x48004800u;
         constexpr uint32_t kN8    = 0xC800C800u;
