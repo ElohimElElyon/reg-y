@@ -442,6 +442,13 @@ inline int clamp_ctas_per_sm(int thr, int mc) {
     return (occ < mc) ? occ : mc;
 }
 
+inline int pick_sk128_ctas(int t128, int k_tiles, int max_ctas, int num_sms) {
+    const int tw  = t128 * k_tiles;
+    const int cap = (t128 * 3 < num_sms) ? num_sms : max_ctas;
+    int c = (tw < cap) ? tw : cap;
+    return (c > 0) ? c : 1;
+}
+
 inline cudaError_t acquire_workspace(
         Workspace * user_ws, cudaStream_t stream,
         size_t need_floats, int need_ctas,
@@ -2071,9 +2078,9 @@ inline cudaError_t gemm(
         const int total_tiles  = tiles_m * tiles_n;
         const int total_work   = total_tiles * (K / BK);
         const int eff_mc       = detail::clamp_ctas_per_sm<gemm_kernel<WLoader, OutT, BM, BN, BK, THR, K_FLUSH, true, MC>>(THR, MC);
-        const int sk_mc        = (THR == 32 && eff_mc > 8) ? 8 : eff_mc;
+        const int sk_mc        = (THR == 32 && eff_mc > 8) ? 8 : ((THR == 128 && total_tiles <= num_sms + (num_sms >> 2) && eff_mc > 2) ? 2 : eff_mc);
         const int max_sk_ctas  = num_sms * sk_mc;
-        const int split_cap    = (THR == 32) ? (total_tiles * 8) : max_sk_ctas;
+        const int split_cap    = total_tiles * 8;
         int n_ctas             = (total_work < max_sk_ctas) ? total_work : max_sk_ctas;
         if (split_cap < n_ctas) n_ctas = split_cap;
         const int rem          = total_tiles % n_ctas;
@@ -2122,7 +2129,7 @@ inline cudaError_t gemm(
                     }
                     if (allow_sk && (K >= K_FLUSH || (K & 31) != 0)) {
                         const int tw128 = t128 * (K >> 4);
-                        const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
+                        const int sk_ctas = detail::pick_sk128_ctas(t128, K >> 4, n_ctas, num_sms);
                         float * ws_p = nullptr;
                         int   * ws_f = nullptr;
                         cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
@@ -2165,7 +2172,7 @@ inline cudaError_t gemm(
                     }
                     if (allow_sk && (K >= K_FLUSH || (K & 31) != 0)) {
                         const int tw128 = t128 * (K >> 4);
-                        const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
+                        const int sk_ctas = detail::pick_sk128_ctas(t128, K >> 4, n_ctas, num_sms);
                         float * ws_p = nullptr;
                         int   * ws_f = nullptr;
                         cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
@@ -2283,8 +2290,9 @@ inline cudaError_t gemm_fast(
                 }
             }
             if (allow_sk && (K >= 256 || (K & 31) != 0)) {
-                const int tw128 = ((M + 127) >> 7) * ((N + 127) >> 7) * (K >> 4);
-                const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
+                const int t128  = ((M + 127) >> 7) * ((N + 127) >> 7);
+                const int tw128 = t128 * (K >> 4);
+                const int sk_ctas = detail::pick_sk128_ctas(t128, K >> 4, n_ctas, num_sms);
                 float * ws_p = nullptr;
                 int   * ws_f = nullptr;
                 cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
@@ -2308,8 +2316,9 @@ inline cudaError_t gemm_fast(
                 }
             }
             if (allow_sk && (K >= 256 || (K & 31) != 0)) {
-                const int tw128 = ((M + 127) >> 7) * ((N + 127) >> 7) * (K >> 4);
-                const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
+                const int t128  = ((M + 127) >> 7) * ((N + 127) >> 7);
+                const int tw128 = t128 * (K >> 4);
+                const int sk_ctas = detail::pick_sk128_ctas(t128, K >> 4, n_ctas, num_sms);
                 float * ws_p = nullptr;
                 int   * ws_f = nullptr;
                 cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
