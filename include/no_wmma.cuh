@@ -312,7 +312,7 @@ template <typename OutT>
 __device__ __forceinline__ void write_out_elem(OutT * D, int64_t idx, float val, bool is_full) {
     if constexpr (std::is_same<OutT, float>::value) {
         if (is_full) D[idx] = val;
-        else         atomicAdd(&D[idx], val);
+        else         red_global_add_f32(&D[idx], val);
     }
 }
 } // namespace detail
@@ -1716,28 +1716,35 @@ inline cudaError_t gemm(
                                 std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
                                 std::integral_constant<int, 3>{}, std::true_type{});
             }
-        } else if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
-            const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
-                                K >= 16 && (ldy & 7) == 0);
-            if (ok128 && N >= 128 && M >= 128) {
-                const int n_ctas = num_sms * 2;
-                if constexpr (detail::prefer_256x128<WLoader>::value) {
-                    if (M >= 256 && (K & 31) == 0 && K >= 32) {
-                        const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
-                        const int waves = (t256 + n_ctas - 1) / n_ctas;
-                        if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
-                            dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
-                            gemm_256x128_generic_kernel<WLoader, 8><<<g, 256, 0, stream>>>(
-                                wp, Y, D, M, N, K, ldy, ldc);
-                            return cudaGetLastError();
+        } else {
+            if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
+                const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
+                                    K >= 16 && (ldy & 7) == 0);
+                if (ok128 && N >= 128 && M >= 128) {
+                    const int n_ctas = num_sms * 2;
+                    if constexpr (detail::prefer_256x128<WLoader>::value) {
+                        if (M >= 256 && (K & 31) == 0 && K >= 32) {
+                            const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
+                            const int waves = (t256 + n_ctas - 1) / n_ctas;
+                            if (t256 >= 96 && t256 * 100 >= waves * n_ctas * 85) {
+                                dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
+                                gemm_256x128_generic_kernel<WLoader, 8><<<g, 256, 0, stream>>>(
+                                    wp, Y, D, M, N, K, ldy, ldc);
+                                return cudaGetLastError();
+                            }
                         }
                     }
+                    cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
+                    if (err != cudaSuccess) return err;
+                    gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
+                        wp, Y, D, M, N, K, ldy, ldc, n_ctas);
+                    return cudaGetLastError();
                 }
-                cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
-                if (err != cudaSuccess) return err;
-                gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
-                    wp, Y, D, M, N, K, ldy, ldc, n_ctas);
-                return cudaGetLastError();
+            }
+            if (N > 96) {
+                return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 128>{},
+                                std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
+                                std::integral_constant<int, 3>{}, std::true_type{});
             }
         }
         if constexpr (std::is_same<OutT, half>::value && FP32_ACC_F16) {
