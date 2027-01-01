@@ -18,17 +18,21 @@
 //   - The activation/B tile (Y) stays 100% in registers across warp lanes and is broadcast
 //     via __shfl_sync + PTX fma.rn.f16x2 (.H0_H0 / .H1_H1) modifiers.
 //   - Auto-routed across the entire N=1..inf spectrum (0 spills across all kernels):
-//       * N=1..8     : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR -> 575 GB/s N=1, 4.18 TF N=8)
+//       * N=1..8     : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR -> ~575 GB/s N=1 [~79% of 732 GB/s spec], 4.18 TF N=8)
 //       * N=9..16    : 32x16x32  (1-warp, 0 BAR, 5.1 KB SMEM -> 4.54 TF)
 //       * N=17..32   : 64x32x32  (4-warp, 9.2 KB SMEM -> 8.61 TF)
 //       * N=33..96   : 64x64x32  (4-warp, 9.2 KB SMEM -> 13.5-14.4 TF; Stream-K / 2D)
 //       * N>96       : 64x128x32 (4-warp, 3 CTAs/SM) or 128x128 FP32-acc (N>=1024)
-//       * Fast FP16  : 256x128 (pure HFMA2, 16.4-17.3 TF) / SK128 (RED.F16x2, 12+ TF)
-//   - Precision & determinism:
-//       * Stream-K uses deterministic FP32 workspace fixup with self-resetting flags
-//         (zero atomic RED on D, zero per-launch cudaMemset, bit-exact across runs, CUDA Graph ready).
+//       * Fast FP16  : 256x128 (pure HFMA2, 16.4-17.3 TF) / SK128 (half2->FP32 fixup, 12-14+ TF)
+//   - Precision, determinism & CUDA Graphs:
+//       * Stream-K uses fixed-order FP32 workspace fixup with self-resetting flags
+//         (zero atomic RED on D, zero per-launch cudaMemset; bit-exact for fixed (M, N, K, num_sms, route);
+//          note: not batch-size invariant across different N/routes).
+//       * CUDA Graph capture: pass an explicit per-graph/stream Workspace pre-sized via ensure() BEFORE
+//         cudaStreamBeginCapture (the default implicit per-(dev,stream) pool may allocate on first use).
 //       * gemm / gemm_f16 / gemm_f16_to_f16 / gemm_f16_to_f16_safe : periodic FP32 flush every
-//         K_FLUSH=256 (NMSE ~5e-6, immune to >65504 outliers and biased-mean FP16 stagnation).
+//         K_FLUSH=256 (NMSE ~5e-6; prevents cross-chunk overflow/stagnation; individual products or
+//         sums within a single 256-K chunk still accumulate in FP16).
 //       * gemm_fast / gemm_f16_to_f16_fast : explicit opt-in pure FP16 accumulation (256x128 / SK128)
 //         for zero-mean LLM weights where peak 16-17 TF matters.
 //   - Custom quantized formats (no-fp4, no-fp8, no-bf16, no-intq) plug in via WLoader.
@@ -127,7 +131,17 @@ static __device__ __forceinline__ int ld_global_cv_s32(const int * addr) {
 #endif
 }
 
-static __device__ __forceinline__ float ld_global_cg_f32(const float * addr) {
+static __device__ __forceinline__ uint32_t ld_global_cv_u32(const uint32_t * addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+    uint32_t v;
+    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(addr) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const volatile uint32_t *>(addr);
+#endif
+}
+
+static __device__ __forceinline__ float ld_global_cv_f32(const float * addr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
     float v;
     asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(addr) : "memory");
@@ -333,17 +347,18 @@ struct SkSchedule {
     }
 };
 
-// Reusable Stream-K FP32 fixup workspace (allocated once, self-resetting flags -> zero per-launch memset).
+// Reusable Stream-K fixup workspace (allocated once, self-resetting flags -> zero per-launch memset).
+// For CUDA Graph capture, allocate a dedicated Workspace per graph/stream via ensure(..., stream) BEFORE capture.
 struct Workspace {
     float * partials       = nullptr;
     int   * flags          = nullptr;
     size_t  partial_floats = 0;
     int     max_ctas       = 0;
 
-    cudaError_t ensure(size_t need_floats, int need_ctas) {
+    cudaError_t ensure(size_t need_floats, int need_ctas, cudaStream_t stream = 0) {
         if (partial_floats >= need_floats && max_ctas >= need_ctas) return cudaSuccess;
         release();
-        const size_t alloc_floats = (need_floats < 1835008u) ? 1835008u : need_floats; // >= 112 * 128 * 128 (~7.3 MB)
+        const size_t alloc_floats = (need_floats < 1376256u) ? 1376256u : need_floats; // >= 168 * 64*128 (~5.5 MB; SK128 uses 3.67 MB)
         const int    alloc_ctas   = (need_ctas < 672) ? 672 : need_ctas;
         cudaError_t e = cudaMalloc(&partials, alloc_floats * sizeof(float));
         if (e != cudaSuccess) return e;
@@ -353,7 +368,7 @@ struct Workspace {
             partials = nullptr;
             return e;
         }
-        e = cudaMemset(flags, 0, (size_t) alloc_ctas * sizeof(int));
+        e = cudaMemsetAsync(flags, 0, (size_t) alloc_ctas * sizeof(int), stream);
         if (e != cudaSuccess) {
             release();
             return e;
@@ -432,7 +447,7 @@ inline cudaError_t acquire_workspace(
         size_t need_floats, int need_ctas,
         float * & out_partials, int * & out_flags) {
     if (user_ws != nullptr) {
-        cudaError_t e = user_ws->ensure(need_floats, need_ctas);
+        cudaError_t e = user_ws->ensure(need_floats, need_ctas, stream);
         if (e != cudaSuccess) return e;
         out_partials = user_ws->partials;
         out_flags    = user_ws->flags;
@@ -488,7 +503,7 @@ inline cudaError_t acquire_workspace(
         }
     }
     slots[idx].tick = ++g_tick;
-    e = slots[idx].ws.ensure(need_floats, need_ctas);
+    e = slots[idx].ws.ensure(need_floats, need_ctas, stream);
     if (e == cudaSuccess) {
         out_partials = slots[idx].ws.partials;
         out_flags    = slots[idx].ws.flags;
@@ -501,7 +516,7 @@ inline cudaError_t acquire_workspace(
 // ----------------------------------------------------------------------------
 // 1D Register-Y (SHFL_X) GEMV for decode / MTP (N = 1..8, K multiple of 256)
 //   - Combinatorial winner: K_LANES=16, R_ROWS=2, WARPS=2, FLUSH_SUPER=2 (512 K)
-//   - 0 SMEM, 0 barriers, 0 spills -> 575 GB/s at N=1 (98% HBM2), 4.18 TF at N=8.
+//   - 0 SMEM, 0 barriers, 0 spills -> ~575 GB/s at N=1 (~79% of 732 GB/s spec), 4.18 TF at N=8.
 // ----------------------------------------------------------------------------
 template <typename WLoader, typename OutT, int BN, int R_ROWS = 2, int WARPS = 2, int FLUSH_SUPER = 2>
 __launch_bounds__(WARPS * 32, 8)
@@ -669,11 +684,13 @@ inline cudaError_t gemv_shfl(
         int ldy, int ldc,
         cudaStream_t stream = 0) {
     if (M == 0 || N == 0) return cudaSuccess;
-    if (M < 0 || N < 1 || N > 8 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0) {
+    if (M < 0 || N < 1 || N > 8 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0 ||
+        Y == nullptr || D == nullptr || (reinterpret_cast<uintptr_t>(Y) & 15u) != 0u) {
         return cudaErrorInvalidValue;
     }
     if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
-        if (wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
+        if (wp.W == nullptr || (reinterpret_cast<uintptr_t>(wp.W) & 15u) != 0u ||
+            wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
     }
     if (K == 0) return detail::zero_out_2d(D, M, N, ldc, stream);
     if ((K & 255) != 0) return cudaErrorInvalidValue;
@@ -911,6 +928,7 @@ static __global__ void gemm_kernel(
                     for (int h = b_first; h < (int) blockIdx.x; ++h) {
                         while (ld_global_cv_s32(&ws_flags[h]) == 0) {}
                     }
+                    __threadfence();
                     if constexpr (THR > 32) s_sk[3] = b_first;
                 }
                 if constexpr (THR > 32) {
@@ -925,7 +943,7 @@ static __global__ void gemm_kernel(
                     for (int j = 0; j < TN; ++j) {
 #pragma unroll
                         for (int i = 0; i < TM; ++i) {
-                            f_acc[i][j] += ld_global_cg_f32(&src_p[(j * TM + i) * THR]);
+                            f_acc[i][j] += ld_global_cv_f32(&src_p[(j * TM + i) * THR]);
                         }
                     }
                 }
@@ -944,7 +962,7 @@ static __global__ void gemm_kernel(
         const int ep_bn = STREAM_K ? ((s_sk[0] / ep_tm) * BN) : blk_n;
 
         if constexpr (std::is_same<OutT, half>::value) {
-            const bool even_ldc = ((ldc & 1) == 0);
+            const bool even_ldc = ((ldc & 1) == 0) && ((reinterpret_cast<uintptr_t>(D) & 3u) == 0u);
 #pragma unroll
             for (int j = 0; j < TN; ++j) {
                 const int col = ep_bn + tn_base + j;
@@ -1244,15 +1262,13 @@ static __global__ void gemm_sk_128x128_f16_kernel(
         mma(st);
 
         if (kt_end < n_kt) {
-            // Helper CTA: unpack acc[4][8] -> FP32 coalesced to ws_partials[blockIdx.x] and signal.
-            float * dst_p = ws_partials + int64_t(blockIdx.x) * 16384 + tid;
+            // Helper CTA: write raw packed half2 acc[4][8] (32 KB/CTA -> 3.67 MB for 112 CTAs, fits in 4 MB L2).
+            uint32_t * dst_p = reinterpret_cast<uint32_t *>(ws_partials) + int64_t(blockIdx.x) * 8192 + tid;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const float2 fv = __half22float2(*reinterpret_cast<const half2 *>(&acc[i][j]));
-                    dst_p[(j * 8 + i * 2 + 0) * 256] = fv.x;
-                    dst_p[(j * 8 + i * 2 + 1) * 256] = fv.y;
+                    dst_p[(j * 4 + i) * 256] = acc[i][j];
                 }
             }
             __threadfence();
@@ -1261,9 +1277,10 @@ static __global__ void gemm_sk_128x128_f16_kernel(
             continue;
         }
 
+        const bool d_align16 = ((reinterpret_cast<uintptr_t>(D) & 15u) == 0u);
         if (is_full) {
             if constexpr (std::is_same<OutT, float>::value) {
-                const bool can_stg128 = ((ldc & 3) == 0) && (blk_m + wm + 7 < M);
+                const bool can_stg128 = d_align16 && ((ldc & 3) == 0) && (blk_m + wm + 7 < M);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int col = blk_n + wn + j;
@@ -1286,8 +1303,8 @@ static __global__ void gemm_sk_128x128_f16_kernel(
                     }
                 }
             } else {
-                const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
-                const bool even_ldc   = ((ldc & 1) == 0);
+                const bool can_stg128 = d_align16 && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
+                const bool even_ldc   = ((ldc & 1) == 0) && ((reinterpret_cast<uintptr_t>(D) & 3u) == 0u);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int col = blk_n + wn + j;
@@ -1311,20 +1328,21 @@ static __global__ void gemm_sk_128x128_f16_kernel(
                 }
             }
         } else {
-            // Finisher CTA (kt_start > 0 && kt_end == n_kt): O(1) b_first, reduce 1 col at a time (8 regs), reset flags.
+            // Finisher CTA (kt_start > 0 && kt_end == n_kt): acquire helpers, sum raw half2 in FP32, reset flags.
             if (tid == 0) {
                 const int bf = sk.first_helper((int) blockIdx.x, t_lo);
                 for (int h = bf; h < (int) blockIdx.x; ++h) {
                     while (ld_global_cv_s32(&ws_flags[h]) == 0) {}
                 }
+                __threadfence();
                 s_bf = bf;
             }
             __syncthreads();
             const int b_first = s_bf;
-            const bool can_stg128 = std::is_same<OutT, float>::value
+            const bool can_stg128 = d_align16 && (std::is_same<OutT, float>::value
                 ? (((ldc & 3) == 0) && (blk_m + wm + 7 < M))
-                : (((ldc & 7) == 0) && (blk_m + wm + 7 < M));
-            const bool even_ldc = ((ldc & 1) == 0);
+                : (((ldc & 7) == 0) && (blk_m + wm + 7 < M)));
+            const bool even_ldc = ((ldc & 1) == 0) && ((reinterpret_cast<uintptr_t>(D) & 3u) == 0u);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int col = blk_n + wn + j;
@@ -1337,10 +1355,13 @@ static __global__ void gemm_sk_128x128_f16_kernel(
                     fv[i * 2 + 1] = f2.y;
                 }
                 for (int h = b_first; h < (int) blockIdx.x; ++h) {
-                    const float * src_p = ws_partials + int64_t(h) * 16384 + (j * 8) * 256 + tid;
+                    const uint32_t * src_p = reinterpret_cast<const uint32_t *>(ws_partials) + int64_t(h) * 8192 + (j * 4) * 256 + tid;
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        fv[r] += ld_global_cg_f32(&src_p[r * 256]);
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t u = ld_global_cv_u32(&src_p[i * 256]);
+                        const float2 p2  = __half22float2(*reinterpret_cast<const half2 *>(&u));
+                        fv[i * 2 + 0] += p2.x;
+                        fv[i * 2 + 1] += p2.y;
                     }
                 }
                 if constexpr (std::is_same<OutT, float>::value) {
@@ -1512,8 +1533,9 @@ static __global__ void gemm_256x128_f16_kernel(
     step_stage(sw_rd0, sy_rd0, sw_wr1, sy_wr1, true);
     step_stage(sw_rd1, sy_rd1, sw_wr0, sy_wr0, false);
 
+    const bool d_align16 = ((reinterpret_cast<uintptr_t>(D) & 15u) == 0u);
     if constexpr (std::is_same<OutT, float>::value) {
-        const bool can_stg128 = ((ldc & 3) == 0) && (blk_m + wm + 15 < M);
+        const bool can_stg128 = d_align16 && ((ldc & 3) == 0) && (blk_m + wm + 15 < M);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int col = blk_n + wn + j;
@@ -1537,7 +1559,7 @@ static __global__ void gemm_256x128_f16_kernel(
             }
         }
     } else {
-        const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 15 < M);
+        const bool can_stg128 = d_align16 && ((ldc & 7) == 0) && (blk_m + wm + 15 < M);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int col = blk_n + wn + j;
@@ -1674,8 +1696,9 @@ static __global__ void gemm_256x128_generic_kernel(
     step_stage(sw_rd0, sy_rd0, sw_wr1, sy_wr1, true);
     step_stage(sw_rd1, sy_rd1, sw_wr0, sy_wr0, false);
 
+    const bool d_align16 = ((reinterpret_cast<uintptr_t>(D) & 15u) == 0u);
     if constexpr (std::is_same<OutT, float>::value) {
-        const bool can_stg128 = ((ldc & 3) == 0) && (blk_m + wm + 15 < M);
+        const bool can_stg128 = d_align16 && ((ldc & 3) == 0) && (blk_m + wm + 15 < M);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int col = blk_n + wn + j;
@@ -1699,7 +1722,7 @@ static __global__ void gemm_256x128_generic_kernel(
             }
         }
     } else {
-        const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 15 < M);
+        const bool can_stg128 = d_align16 && ((ldc & 7) == 0) && (blk_m + wm + 15 < M);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int col = blk_n + wn + j;
@@ -1844,14 +1867,12 @@ static __global__ void gemm_sk_128x128_generic_kernel(
         mma(st);
 
         if (kt_end < n_kt) {
-            float * dst_p = ws_partials + int64_t(blockIdx.x) * 16384 + tid;
+            uint32_t * dst_p = reinterpret_cast<uint32_t *>(ws_partials) + int64_t(blockIdx.x) * 8192 + tid;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const float2 fv = __half22float2(*reinterpret_cast<const half2 *>(&acc[i][j]));
-                    dst_p[(j * 8 + i * 2 + 0) * 256] = fv.x;
-                    dst_p[(j * 8 + i * 2 + 1) * 256] = fv.y;
+                    dst_p[(j * 4 + i) * 256] = acc[i][j];
                 }
             }
             __threadfence();
@@ -1860,9 +1881,10 @@ static __global__ void gemm_sk_128x128_generic_kernel(
             continue;
         }
 
+        const bool d_align16 = ((reinterpret_cast<uintptr_t>(D) & 15u) == 0u);
         if (is_full) {
             if constexpr (std::is_same<OutT, float>::value) {
-                const bool can_stg128 = ((ldc & 3) == 0) && (blk_m + wm + 7 < M);
+                const bool can_stg128 = d_align16 && ((ldc & 3) == 0) && (blk_m + wm + 7 < M);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int col = blk_n + wn + j;
@@ -1885,8 +1907,8 @@ static __global__ void gemm_sk_128x128_generic_kernel(
                     }
                 }
             } else {
-                const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
-                const bool even_ldc   = ((ldc & 1) == 0);
+                const bool can_stg128 = d_align16 && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
+                const bool even_ldc   = ((ldc & 1) == 0) && ((reinterpret_cast<uintptr_t>(D) & 3u) == 0u);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int col = blk_n + wn + j;
@@ -1915,14 +1937,15 @@ static __global__ void gemm_sk_128x128_generic_kernel(
                 for (int h = bf; h < (int) blockIdx.x; ++h) {
                     while (ld_global_cv_s32(&ws_flags[h]) == 0) {}
                 }
+                __threadfence();
                 s_bf = bf;
             }
             __syncthreads();
             const int b_first = s_bf;
-            const bool can_stg128 = std::is_same<OutT, float>::value
+            const bool can_stg128 = d_align16 && (std::is_same<OutT, float>::value
                 ? (((ldc & 3) == 0) && (blk_m + wm + 7 < M))
-                : (((ldc & 7) == 0) && (blk_m + wm + 7 < M));
-            const bool even_ldc = ((ldc & 1) == 0);
+                : (((ldc & 7) == 0) && (blk_m + wm + 7 < M)));
+            const bool even_ldc = ((ldc & 1) == 0) && ((reinterpret_cast<uintptr_t>(D) & 3u) == 0u);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int col = blk_n + wn + j;
@@ -1935,10 +1958,13 @@ static __global__ void gemm_sk_128x128_generic_kernel(
                     fv[i * 2 + 1] = f2.y;
                 }
                 for (int h = b_first; h < (int) blockIdx.x; ++h) {
-                    const float * src_p = ws_partials + int64_t(h) * 16384 + (j * 8) * 256 + tid;
+                    const uint32_t * src_p = reinterpret_cast<const uint32_t *>(ws_partials) + int64_t(h) * 8192 + (j * 4) * 256 + tid;
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        fv[r] += ld_global_cg_f32(&src_p[r * 256]);
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t u = ld_global_cv_u32(&src_p[i * 256]);
+                        const float2 p2  = __half22float2(*reinterpret_cast<const half2 *>(&u));
+                        fv[i * 2 + 0] += p2.x;
+                        fv[i * 2 + 1] += p2.y;
                     }
                 }
                 if constexpr (std::is_same<OutT, float>::value) {
@@ -2010,11 +2036,13 @@ inline cudaError_t gemm(
         bool allow_sk = true,
         Workspace * ws = nullptr) {
     if (M == 0 || N == 0) return cudaSuccess;
-    if (M < 0 || N < 0 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0) {
+    if (M < 0 || N < 0 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0 ||
+        Y == nullptr || D == nullptr || (reinterpret_cast<uintptr_t>(Y) & 15u) != 0u) {
         return cudaErrorInvalidValue;
     }
     if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
-        if (wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
+        if (wp.W == nullptr || (reinterpret_cast<uintptr_t>(wp.W) & 15u) != 0u ||
+            wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
     }
     if (K == 0) return detail::zero_out_2d(D, M, N, ldc, stream);
     if ((K & 15) != 0) return cudaErrorInvalidValue;
@@ -2027,7 +2055,8 @@ inline cudaError_t gemm(
         }
     }
 
-    const bool f16_pair_ok = ((M & 1) == 0) && ((ldc & 1) == 0);
+    const bool out_pair_ok = ((M & 1) == 0) && ((ldc & 1) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(D) & (sizeof(OutT) * 2u - 1u)) == 0u);
 
     auto dispatch = [&](auto bm_tag, auto bn_tag, auto bk_tag, auto thr_tag, auto mc_tag, auto force_sk_tag) -> cudaError_t {
         constexpr int BM       = decltype(bm_tag)::value;
@@ -2042,7 +2071,11 @@ inline cudaError_t gemm(
         const int total_tiles  = tiles_m * tiles_n;
         const int total_work   = total_tiles * (K / BK);
         const int eff_mc       = detail::clamp_ctas_per_sm<gemm_kernel<WLoader, OutT, BM, BN, BK, THR, K_FLUSH, true, MC>>(THR, MC);
-        const int n_ctas       = (total_work < num_sms * eff_mc) ? total_work : (num_sms * eff_mc);
+        const int sk_mc        = (THR == 32 && eff_mc > 8) ? 8 : eff_mc;
+        const int max_sk_ctas  = num_sms * sk_mc;
+        const int split_cap    = (THR == 32) ? (total_tiles * 8) : max_sk_ctas;
+        int n_ctas             = (total_work < max_sk_ctas) ? total_work : max_sk_ctas;
+        if (split_cap < n_ctas) n_ctas = split_cap;
         const int rem          = total_tiles % n_ctas;
         const int waves        = (total_tiles + n_ctas - 1) / n_ctas;
         const bool use_sk      = allow_sk && (K >= K_FLUSH) && (n_ctas > 0) &&
@@ -2062,7 +2095,7 @@ inline cudaError_t gemm(
         return cudaGetLastError();
     };
 
-    if (N <= 16) {
+    if (N <= 16 || M <= 32) {
         return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
                         std::integral_constant<int, 12>{}, std::false_type{});
@@ -2073,11 +2106,11 @@ inline cudaError_t gemm(
     } else {
         if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
             const int t128 = ((M + 127) >> 7) * ((N + 127) >> 7);
-            const bool ok128 = (f16_pair_ok && (K & 15) == 0 && K >= 16);
+            const bool ok128_k = ((K & 15) == 0 && K >= 16);
             if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
-                if (ok128 && N >= 128 && M >= 128) {
+                if (ok128_k && N >= 128 && M >= 128) {
                     const int n_ctas = num_sms * detail::clamp_ctas_per_sm<gemm_sk_128x128_f16_kernel<16, 2, half>>(256, 2);
-                    if (M >= 256 && (K & 31) == 0 && K >= 32) {
+                    if (out_pair_ok && M >= 256 && (K & 31) == 0 && K >= 32) {
                         const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                         const int waves = (t256 + n_ctas - 1) / n_ctas;
                         if (t256 * 100 >= waves * n_ctas * 85) {
@@ -2088,11 +2121,11 @@ inline cudaError_t gemm(
                         }
                     }
                     if (allow_sk && (K >= K_FLUSH || (K & 31) != 0)) {
-                        const int tw128 = ((M + 127) >> 7) * ((N + 127) >> 7) * (K >> 4);
+                        const int tw128 = t128 * (K >> 4);
                         const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
                         float * ws_p = nullptr;
                         int   * ws_f = nullptr;
-                        cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 16384, sk_ctas, ws_p, ws_f);
+                        cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
                         if (err != cudaSuccess) return err;
                         gemm_sk_128x128_f16_kernel<16, 2, half><<<sk_ctas, 256, 0, stream>>>(
                             wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc, SkSchedule::make(tw128, sk_ctas), ws_p, ws_f);
@@ -2100,7 +2133,7 @@ inline cudaError_t gemm(
                     }
                 }
             } else {
-                if (ok128 && N >= 1024 && t128 >= num_sms * 6) {
+                if (out_pair_ok && ok128_k && N >= 1024 && t128 >= num_sms * 6) {
                     dim3 g((unsigned int) ((M + 127) >> 7), (unsigned int) ((N + 127) >> 7));
                     gemm_128x128_f16_kernel<OutT, 16, 8, K_FLUSH><<<g, 256, 0, stream>>>(
                         wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
@@ -2114,11 +2147,12 @@ inline cudaError_t gemm(
             }
         } else {
             if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
-                const bool ok128 = (f16_pair_ok && (K & 15) == 0 && K >= 16);
-                if (ok128 && N >= 128 && M >= 128) {
+                const bool ok128_k = ((K & 15) == 0 && K >= 16);
+                if (ok128_k && N >= 128 && M >= 128) {
+                    const int t128 = ((M + 127) >> 7) * ((N + 127) >> 7);
                     const int n_ctas = num_sms * detail::clamp_ctas_per_sm<gemm_sk_128x128_generic_kernel<WLoader, 16, 2, half>>(256, 2);
                     if constexpr (detail::prefer_256x128<WLoader>::value) {
-                        if (M >= 256 && (K & 31) == 0 && K >= 32) {
+                        if (out_pair_ok && M >= 256 && (K & 31) == 0 && K >= 32) {
                             const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                             const int waves = (t256 + n_ctas - 1) / n_ctas;
                             if (t256 * 100 >= waves * n_ctas * 85) {
@@ -2130,11 +2164,11 @@ inline cudaError_t gemm(
                         }
                     }
                     if (allow_sk && (K >= K_FLUSH || (K & 31) != 0)) {
-                        const int tw128 = ((M + 127) >> 7) * ((N + 127) >> 7) * (K >> 4);
+                        const int tw128 = t128 * (K >> 4);
                         const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
                         float * ws_p = nullptr;
                         int   * ws_f = nullptr;
-                        cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 16384, sk_ctas, ws_p, ws_f);
+                        cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
                         if (err != cudaSuccess) return err;
                         gemm_sk_128x128_generic_kernel<WLoader, 16, 2, half><<<sk_ctas, 256, 0, stream>>>(
                             wp, Y, D, M, N, K, ldy, ldc, SkSchedule::make(tw128, sk_ctas), ws_p, ws_f);
@@ -2219,11 +2253,13 @@ inline cudaError_t gemm_fast(
         bool allow_sk = true,
         Workspace * ws = nullptr) {
     if (M == 0 || N == 0) return cudaSuccess;
-    if (M < 0 || N < 0 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0) {
+    if (M < 0 || N < 0 || K < 0 || ldc < M || ldy < K || (ldy & 7) != 0 ||
+        Y == nullptr || D == nullptr || (reinterpret_cast<uintptr_t>(Y) & 15u) != 0u) {
         return cudaErrorInvalidValue;
     }
     if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
-        if (wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
+        if (wp.W == nullptr || (reinterpret_cast<uintptr_t>(wp.W) & 15u) != 0u ||
+            wp.ldw < K || (wp.ldw & 7) != 0) return cudaErrorInvalidValue;
     }
     if (K == 0) return detail::zero_out_2d(D, M, N, ldc, stream);
     if ((K & 15) != 0) return cudaErrorInvalidValue;
@@ -2231,10 +2267,12 @@ inline cudaError_t gemm_fast(
     num_sms = detail::resolve_num_sms(num_sms);
 
     if (N >= 128 && M >= 128 && (K & 15) == 0 && K >= 16) {
-        const bool f16_pair_ok = ((M & 1) == 0) && ((ldc & 1) == 0);
+        const bool out_pair_ok = std::is_same<OutT, float>::value
+            ? true
+            : (((M & 1) == 0) && ((ldc & 1) == 0) && ((reinterpret_cast<uintptr_t>(D) & 3u) == 0u));
         if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
             const int n_ctas = num_sms * detail::clamp_ctas_per_sm<gemm_sk_128x128_f16_kernel<16, 2, OutT>>(256, 2);
-            if (f16_pair_ok && M >= 256 && (K & 31) == 0 && K >= 32) {
+            if (out_pair_ok && M >= 256 && (K & 31) == 0 && K >= 32) {
                 const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                 const int waves = (t256 + n_ctas - 1) / n_ctas;
                 if (t256 * 100 >= waves * n_ctas * 85) {
@@ -2249,7 +2287,7 @@ inline cudaError_t gemm_fast(
                 const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
                 float * ws_p = nullptr;
                 int   * ws_f = nullptr;
-                cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 16384, sk_ctas, ws_p, ws_f);
+                cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
                 if (err != cudaSuccess) return err;
                 gemm_sk_128x128_f16_kernel<16, 2, OutT><<<sk_ctas, 256, 0, stream>>>(
                     wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc, SkSchedule::make(tw128, sk_ctas), ws_p, ws_f);
@@ -2258,7 +2296,7 @@ inline cudaError_t gemm_fast(
         } else {
             const int n_ctas = num_sms * detail::clamp_ctas_per_sm<gemm_sk_128x128_generic_kernel<WLoader, 16, 2, OutT>>(256, 2);
             if constexpr (detail::prefer_256x128<WLoader>::value) {
-                if (f16_pair_ok && M >= 256 && (K & 31) == 0 && K >= 32) {
+                if (out_pair_ok && M >= 256 && (K & 31) == 0 && K >= 32) {
                     const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
                     const int waves = (t256 + n_ctas - 1) / n_ctas;
                     if (t256 * 100 >= waves * n_ctas * 85) {
@@ -2274,7 +2312,7 @@ inline cudaError_t gemm_fast(
                 const int sk_ctas = (tw128 < n_ctas) ? tw128 : n_ctas;
                 float * ws_p = nullptr;
                 int   * ws_f = nullptr;
-                cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 16384, sk_ctas, ws_p, ws_f);
+                cudaError_t err = detail::acquire_workspace(ws, stream, (size_t) sk_ctas * 8192, sk_ctas, ws_p, ws_f);
                 if (err != cudaSuccess) return err;
                 gemm_sk_128x128_generic_kernel<WLoader, 16, 2, OutT><<<sk_ctas, 256, 0, stream>>>(
                     wp, Y, D, M, N, K, ldy, ldc, SkSchedule::make(tw128, sk_ctas), ws_p, ws_f);
@@ -2472,7 +2510,8 @@ static __global__ void gemm_grouped_kernel(
         flush_f32_unscaled<TN, TM2>(h_acc, f_acc);
 
         if constexpr (std::is_same<OutT, half>::value) {
-            const bool can_stg128 = (TM == 8) && ((d.ldc & 7) == 0) && (blk_m + tm_base + 7 < d.M);
+            const bool can_stg128 = (TM == 8) && ((reinterpret_cast<uintptr_t>(d.D) & 15u) == 0u) &&
+                                    ((d.ldc & 7) == 0) && (blk_m + tm_base + 7 < d.M);
 #pragma unroll
             for (int j = 0; j < TN; ++j) {
                 const int col = blk_n + tn_base + j;
@@ -2538,11 +2577,13 @@ inline int prepare_grouped_descs(GroupedDesc<WLoader, OutT> * h_descs, int n_gro
             h_descs[g].tile_end = acc;
             continue;
         }
-        if (d.K < BK || (d.K % BK) != 0 || d.ldc < d.M || d.ldy < d.K || (d.ldy & 7) != 0) {
+        if (d.K < BK || (d.K % BK) != 0 || d.ldc < d.M || d.ldy < d.K || (d.ldy & 7) != 0 ||
+            d.Y == nullptr || d.D == nullptr || (reinterpret_cast<uintptr_t>(d.Y) & 15u) != 0u) {
             return -1;
         }
         if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
-            if (d.wp.ldw < d.K || (d.wp.ldw & 7) != 0) return -1;
+            if (d.wp.W == nullptr || (reinterpret_cast<uintptr_t>(d.wp.W) & 15u) != 0u ||
+                d.wp.ldw < d.K || (d.wp.ldw & 7) != 0) return -1;
         }
         const int tm = (d.M + BM - 1) / BM;
         const int tn = (d.N + BN - 1) / BN;
